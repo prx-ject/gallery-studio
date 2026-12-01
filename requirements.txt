@@ -1,0 +1,4 @@
+customtkinter>=5.2.2
+gallery-dl>=1.27.0
+instaloader>=4.10
+pyinstaller>=6.0
