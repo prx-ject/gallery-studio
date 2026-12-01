@@ -15,6 +15,7 @@ A dark, queue-based desktop GUI for three download engines:
 - Live size tracker, transfer speed, and queue and current-file progress bars
 - Activity log with save/clear
 - Settings for each engine, including a gallery-dl "Update to dev" button and instaloader login, stories, highlights and tagged posts
+- Built-in updater: checks this repo's GitHub releases and can install a new exe in one click
 
 ## Run from source
 
@@ -29,6 +30,22 @@ Double-click `build.bat`. It creates a virtual environment, installs the require
 
 Put an `icon.ico` next to `build.bat` to give the exe a custom icon.
 
+## Updates
+
+Gallery Studio checks the latest release on this repo, on startup (can be turned off in Settings) and whenever you click **Check for updates** in the sidebar or in Settings › Updates.
+
+- If the release has `GalleryStudio.exe` attached, the app downloads it, swaps it in and restarts.
+- If there's no exe attached, or you're running from source, it opens the GitHub page instead.
+- If the repo has no releases yet, it compares against `VERSION` in `app.py` on `main`.
+
+### Publishing a new version
+
+1. Bump `VERSION` in `app.py` (for example `"1.4"`) and push to `main`.
+2. Run `build.bat` to build `dist\GalleryStudio.exe`.
+3. On GitHub, go to **Releases › Draft a new release**, create a tag that matches the version (`v1.4`), write what changed in the description, attach `GalleryStudio.exe`, and publish.
+
+The release description is shown to users in the update prompt. The attached file must be named `GalleryStudio.exe`.
+
 ## Notes
 
 - Settings and the queue are saved to `~/.gallery_studio.json`.
@@ -38,6 +55,7 @@ Put an `icon.ico` next to `build.bat` to give the exe a custom icon.
 
 ## Version history
 
+- **1.3**: Check for updates from GitHub, with one-click install of the release exe
 - **1.2**: instaloader engine for Instagram profiles
 - **1.1**: gallery-dl "Update to dev" button and optional external gallery-dl executable
 - **1.0**: Initial release: gallery-dl and Cyberdrop-DL queue GUI

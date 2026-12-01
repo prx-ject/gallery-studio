@@ -1,7 +1,10 @@
 """
-Gallery Studio  v1.2
+Gallery Studio  v1.3
 One queue-based desktop GUI for gallery-dl (bundled), instaloader (bundled, Instagram
 profiles) and Cyberdrop-DL (external).
+
+v1.3: Check for updates from GitHub (github.com/prx-ject/gallery-studio): a sidebar button,
+      an optional check on startup, and one-click install of the exe attached to a release.
 
 v1.2: instaloader engine for Instagram profiles, with its own Settings section
       (login/session, stories, highlights, tagged, fast update) and Auto routing.
@@ -43,6 +46,9 @@ import subprocess
 import threading
 import time
 import tkinter as tk
+import urllib.error
+import urllib.request
+import webbrowser
 from collections import deque
 from dataclasses import asdict, dataclass
 from tkinter import filedialog, messagebox, ttk
@@ -52,7 +58,7 @@ from urllib.parse import urlparse
 import customtkinter as ctk
 
 APP_NAME = "Gallery Studio"
-VERSION = "1.2"
+VERSION = "1.3"
 CFG_PATH = os.path.join(os.path.expanduser("~"), ".gallery_studio.json")
 
 # palette (matches the dark / purple look)
@@ -88,6 +94,7 @@ DEFAULTS = {
     "cdl_template": CDL_PRESETS["v9 (documented flags)"],
     "cdl_extra": "",
     "cdl_domains": "cyberdrop, bunkr, gofile, pixeldrain, saint",
+    "upd_auto": True,
     "jobs": [],
 }
 
@@ -173,6 +180,58 @@ def same_file(a: str, b: str) -> bool:
         return os.path.samefile(a, b)
     except OSError:
         return os.path.abspath(a).lower() == os.path.abspath(b).lower()
+
+
+# ------------------------------ updates ------------------------------------
+UPDATE_REPO = "prx-ject/gallery-studio"
+REPO_URL = f"https://github.com/{UPDATE_REPO}"
+UPDATE_API = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+UPDATE_RAW = f"https://raw.githubusercontent.com/{UPDATE_REPO}/main/app.py"
+TRUSTED_DL_HOSTS = ("github.com", "githubusercontent.com")
+EXE_NAME = "GalleryStudio.exe"
+
+
+def parse_version(v: str) -> tuple:
+    nums = [int(x) for x in re.findall(r"\d+", v or "")[:3]]
+    return tuple(nums + [0] * (3 - len(nums)))
+
+
+def http_get(url: str, timeout: int = 20) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": f"GalleryStudio/{VERSION}",
+                                               "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def fetch_latest() -> dict:
+    """Latest published release on GitHub. Falls back to VERSION in app.py on main when there are no releases."""
+    try:
+        data = json.loads(http_get(UPDATE_API).decode("utf-8"))
+        assets = [a for a in data.get("assets", []) if str(a.get("name", "")).lower().endswith(".exe")]
+        assets.sort(key=lambda a: a.get("name") != EXE_NAME)
+        a = assets[0] if assets else None
+        return {"version": data.get("tag_name") or data.get("name") or "0", "notes": (data.get("body") or "").strip(),
+                "page": data.get("html_url") or REPO_URL + "/releases",
+                "asset_url": a.get("browser_download_url") if a else None,
+                "asset_size": int(a.get("size") or 0) if a else 0, "source": "release"}
+    except urllib.error.HTTPError as e:
+        if e.code == 403:
+            raise RuntimeError("GitHub rate limit reached. Try again in an hour.") from None
+        if e.code != 404:
+            raise RuntimeError(f"GitHub returned HTTP {e.code}.") from None
+    src = http_get(UPDATE_RAW).decode("utf-8", "replace")
+    m = re.search(r'^VERSION\s*=\s*"([^"]+)"', src, re.M)
+    return {"version": m.group(1) if m else "0", "notes": "", "page": REPO_URL, "asset_url": None,
+            "asset_size": 0, "source": "main"}
+
+
+def trusted_url(url: str) -> bool:
+    try:
+        u = urlparse(url)
+    except ValueError:
+        return False
+    host = (u.hostname or "").lower()
+    return u.scheme == "https" and any(host == h or host.endswith("." + h) for h in TRUSTED_DL_HOSTS)
 
 
 IG_RESERVED = {"p", "reel", "reels", "tv", "stories", "explore", "accounts", "direct", "about",
@@ -311,6 +370,10 @@ class App(ctk.CTk):
         self._refresh_all()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(200, self._tick)
+        self.upd_busy = False
+        self.after(4000, self._cleanup_old_exe)
+        if self.cfg.get("upd_auto", True):
+            self.after(2500, lambda: self.check_updates(manual=False))
 
     # ------------------------------ widgets --------------------------------
     @staticmethod
@@ -359,6 +422,11 @@ class App(ctk.CTk):
         ctk.CTkLabel(foot, text="●  Local workspace", text_color=ACCENT_TXT, font=ctk.CTkFont(size=12)).pack(anchor="w", pady=(0, 10))
         ctk.CTkLabel(foot, text="Obsidian Minimal", text_color=MUTED, font=ctk.CTkFont(size=12)).pack(anchor="w")
         ctk.CTkLabel(foot, text=f"Version {VERSION}", text_color=MUTED, font=ctk.CTkFont(size=12)).pack(anchor="w", pady=(6, 0))
+        self.side_upd_btn = ctk.CTkButton(
+            foot, text="↻  Check for updates", anchor="w", height=26, width=150, corner_radius=2, fg_color="transparent",
+            hover_color="#1a1a1f", text_color=ACCENT_TXT, font=ctk.CTkFont(size=12),
+            command=lambda: self.check_updates(manual=True))
+        self.side_upd_btn.pack(anchor="w", pady=(6, 0))
 
     def show(self, name):
         for k, f in self.pages.items():
@@ -635,6 +703,30 @@ class App(ctk.CTk):
         il._r += 1
         ctk.CTkFrame(il, height=6, fg_color="transparent").grid(row=il._r, column=0)
 
+        up = section("Updates")
+        ctk.CTkLabel(up, text="Installed version", text_color=MUTED, font=ctk.CTkFont(size=12)
+                     ).grid(row=up._r, column=0, sticky="w", padx=(18, 12), pady=5)
+        ctk.CTkLabel(up, text=VERSION, text_color=TEXT, font=ctk.CTkFont(size=13, weight="bold")
+                     ).grid(row=up._r, column=1, sticky="w", pady=5)
+        up._r += 1
+        self.v_upd_auto = tk.BooleanVar(value=bool(self.cfg.get("upd_auto", True)))
+        ctk.CTkCheckBox(up, text="Check for updates when Gallery Studio starts", variable=self.v_upd_auto,
+                        fg_color=ACCENT, hover_color=ACCENT_H, corner_radius=2, text_color=TEXT
+                        ).grid(row=up._r, column=1, sticky="w", pady=5)
+        up._r += 1
+        ub = ctk.CTkFrame(up, fg_color="transparent")
+        ub.grid(row=up._r, column=1, sticky="w", pady=(4, 4))
+        self.upd_btn = self.button(ub, "Check for updates", lambda: self.check_updates(manual=True), primary=True, width=150)
+        self.upd_btn.pack(side="left")
+        self.button(ub, "Open GitHub page", lambda: webbrowser.open(REPO_URL), width=140).pack(side="left", padx=8)
+        self.upd_lbl = ctk.CTkLabel(ub, text="", text_color=MUTED, font=ctk.CTkFont(size=12))
+        self.upd_lbl.pack(side="left", padx=6)
+        up._r += 1
+        ctk.CTkLabel(up, text=f"Updates come from the latest release on {REPO_URL}. If that release has "
+                              f"{EXE_NAME} attached, it can be downloaded and installed in one click.",
+                     text_color=DIM, font=ctk.CTkFont(size=11), justify="left", wraplength=640
+                     ).grid(row=up._r, column=1, sticky="w", pady=(0, 14))
+
         self.button(p, "Save settings", self._save_settings, primary=True, width=140
                     ).grid(row=row[0], column=0, sticky="w", padx=28, pady=(0, 22))
         return p
@@ -659,6 +751,7 @@ class App(ctk.CTk):
         self.cfg["prescan"] = bool(self.v_prescan.get())
         for k, var in self.v_il.items():
             self.cfg[k] = bool(var.get())
+        self.cfg["upd_auto"] = bool(self.v_upd_auto.get())
         self.cfg["engine"] = self.engine_seg.get()
 
     def _save_settings(self):
@@ -853,6 +946,153 @@ class App(ctk.CTk):
         self._collect_cfg()
         self._persist()
         self.destroy()
+
+    # ------------------------------- updates ---------------------------------
+    def _upd_status(self, text, color=MUTED):
+        self.upd_lbl.configure(text=text, text_color=color)
+
+    def check_updates(self, manual=True):
+        if self.upd_busy:
+            return
+        self.upd_busy = True
+        self.upd_btn.configure(state="disabled")
+        self._upd_status("Checking…")
+        if manual:
+            self.side_upd_btn.configure(text="↻  Checking…")
+
+        def work():
+            try:
+                self.q.put(("upd_result", manual, fetch_latest(), None))
+            except Exception as e:  # noqa
+                msg = str(e) if isinstance(e, RuntimeError) else "Couldn't reach GitHub. Check your connection."
+                self.q.put(("upd_result", manual, None, msg))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_upd_result(self, manual, info, err):
+        self.upd_busy = False
+        self.upd_btn.configure(state="normal")
+        if err:
+            self._upd_status(err, RED)
+            self.side_upd_btn.configure(text="↻  Check for updates")
+            self._log(f"[update] {err}")
+            if manual:
+                messagebox.showwarning(APP_NAME, f"Couldn't check for updates.\n\n{err}")
+            return
+        latest = info["version"].lstrip("vV")
+        if parse_version(latest) <= parse_version(VERSION):
+            self._upd_status(f"You're on the latest version ({VERSION}).", GREEN)
+            self.side_upd_btn.configure(text="↻  Check for updates")
+            if manual:
+                messagebox.showinfo(APP_NAME, f"You're on the latest version ({VERSION}).")
+            return
+        self._upd_status(f"Version {latest} is available.", ACCENT_TXT)
+        self.side_upd_btn.configure(text=f"●  Update to {latest}")
+        self._log(f"[update] Version {latest} is available (installed: {VERSION}).")
+        notes = info["notes"]
+        if len(notes) > 700:
+            notes = notes[:700].rstrip() + "…"
+        can_install = bool(getattr(sys, "frozen", False) and info["asset_url"])
+        question = ("Download and install it now? Gallery Studio will restart." if can_install
+                    else "Open the GitHub page to get it?")
+        body = f"Gallery Studio {latest} is available. You have {VERSION}.\n\n"
+        if notes:
+            body += f"What's new:\n{notes}\n\n"
+        if not messagebox.askyesno(APP_NAME, body + question):
+            return
+        if not can_install:
+            if getattr(sys, "frozen", False):
+                messagebox.showinfo(APP_NAME, "That version doesn't have an exe attached yet, so the page will open "
+                                              "instead. Download it there, or build it with build.bat.")
+            webbrowser.open(info["page"])
+            return
+        self._download_update(info)
+
+    def _download_update(self, info):
+        if self.running:
+            messagebox.showinfo(APP_NAME, "Stop the queue before installing the update.")
+            return
+        url = info["asset_url"]
+        if not trusted_url(url):
+            messagebox.showerror(APP_NAME, "The download link isn't on GitHub, so the update was cancelled.")
+            return
+        target = sys.executable + ".download"
+        self.upd_busy = True
+        self.upd_btn.configure(state="disabled")
+        self._upd_status("Downloading… 0%")
+        self.show("settings")
+
+        def work():
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": f"GalleryStudio/{VERSION}"})
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    if not trusted_url(r.geturl()):
+                        raise RuntimeError("Download was redirected away from GitHub.")
+                    total = int(r.headers.get("Content-Length") or info["asset_size"] or 0)
+                    done, last = 0, 0.0
+                    with open(target, "wb") as f:
+                        while True:
+                            chunk = r.read(1 << 16)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            done += len(chunk)
+                            if time.time() - last > 0.2:
+                                self.q.put(("upd_progress", done, total))
+                                last = time.time()
+                if info["asset_size"] and done != info["asset_size"]:
+                    raise RuntimeError("Download was incomplete.")
+                with open(target, "rb") as f:
+                    if f.read(2) != b"MZ":
+                        raise RuntimeError("Downloaded file isn't a Windows program.")
+                self.q.put(("upd_ready", target))
+            except Exception as e:  # noqa
+                try:
+                    os.remove(target)
+                except OSError:
+                    pass
+                self.q.put(("upd_failed", str(e)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _install_update(self, new_path):
+        cur = sys.executable
+        old = cur + ".old"
+        try:
+            if os.path.exists(old):
+                os.remove(old)
+            os.replace(cur, old)
+            try:
+                os.replace(new_path, cur)
+            except OSError:
+                os.replace(old, cur)
+                raise
+        except OSError as e:
+            self.upd_busy = False
+            self.upd_btn.configure(state="normal")
+            self._upd_status("Install failed.", RED)
+            messagebox.showerror(APP_NAME, f"Couldn't install the update:\n{e}\n\n"
+                                           "If the app is in Program Files, move it to a folder you can write to.")
+            return
+        self._log("[update] Installed. Restarting…")
+        self._collect_cfg()
+        self._persist()
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("_MEI", "_PYI"))}
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        kw = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
+        try:
+            subprocess.Popen([cur], env=env, close_fds=True, **kw)
+        except OSError as e:
+            messagebox.showinfo(APP_NAME, f"Update installed. Start Gallery Studio again to finish.\n\n({e})")
+        self.destroy()
+
+    def _cleanup_old_exe(self):
+        if not getattr(sys, "frozen", False):
+            return
+        for ext in (".old", ".download"):
+            try:
+                if os.path.exists(sys.executable + ext):
+                    os.remove(sys.executable + ext)
+            except OSError:
+                pass
 
     # --------------------------- background worker -------------------------
     def _popen(self, cmd):
@@ -1135,6 +1375,20 @@ class App(ctk.CTk):
             else:
                 self.gdl_tool_lbl.configure(text=f"Failed ({ver}). See Activity log.", text_color=RED)
             self._log(f"[gallery-dl] {'update' if mode == 'update' else 'version check'} done (code {rc}): {ver}")
+        elif kind == "upd_result":
+            self._on_upd_result(msg[1], msg[2], msg[3])
+        elif kind == "upd_progress":
+            done, total = msg[1], msg[2]
+            self._upd_status(f"Downloading… {int(done * 100 / total)}%" if total else f"Downloading… {fmt_bytes(done)}")
+        elif kind == "upd_ready":
+            self._upd_status("Installing…")
+            self._install_update(msg[1])
+        elif kind == "upd_failed":
+            self.upd_busy = False
+            self.upd_btn.configure(state="normal")
+            self._upd_status("Update failed.", RED)
+            self._log(f"[update] Failed: {msg[1]}")
+            messagebox.showerror(APP_NAME, f"The update didn't download:\n{msg[1]}")
         elif kind == "cdl_test":
             self.cdl_test_lbl.configure(text=msg[1], text_color=GREEN if msg[2] else RED)
 
