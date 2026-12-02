@@ -1,7 +1,11 @@
 """
-Gallery Studio  v1.3
+Gallery Studio  v1.4
 One queue-based desktop GUI for gallery-dl (bundled), instaloader (bundled, Instagram
 profiles) and Cyberdrop-DL (external).
+
+v1.4: Cyberdrop-DL: finds a uv/pipx/pip install by itself, detects v9 vs v10 and uses the
+      right command, adds cookies and user-agent settings, and reads Cyberdrop-DL's own
+      log after each job so blocked or empty runs no longer show as Completed.
 
 v1.3: Check for updates from GitHub (github.com/prx-ject/gallery-studio): a sidebar button,
       an optional check on startup, and one-click install of the exe attached to a release.
@@ -58,7 +62,7 @@ from urllib.parse import urlparse
 import customtkinter as ctk
 
 APP_NAME = "Gallery Studio"
-VERSION = "1.3"
+VERSION = "1.4"
 CFG_PATH = os.path.join(os.path.expanduser("~"), ".gallery_studio.json")
 
 # palette (matches the dark / purple look)
@@ -68,10 +72,14 @@ ACCENT, ACCENT_H, ACCENT_SOFT, ACCENT_TXT = "#8b5cf6", "#7c4de6", "#271f47", "#a
 GREEN, RED, AMBER = "#5fd4a0", "#ef6b6b", "#e5b25d"
 BTN, BTN_H = "#1c1c21", "#26262c"
 
+CDL_AUTO = "Auto-detect (recommended)"
+CDL_V9 = "v9"
+CDL_V10 = "v10"
 CDL_PRESETS = {
-    "v9 (documented flags)": "{exe} --download --ui DISABLED -d {dest} {extra} {url}",
-    "v10 (check --help)": "{exe} download --ui disabled -d {dest} {extra} {url}",
+    CDL_V9: "{exe} --download --ui DISABLED -d {dest} {extra} {url}",
+    CDL_V10: "{exe} download --ui disabled -d {dest} {extra} {url}",
 }
+CDL_OLD_PRESET_NAMES = {"v9 (documented flags)": CDL_V9, "v10 (check --help)": CDL_V10}
 
 DEFAULTS = {
     "dest": os.path.join(os.path.expanduser("~"), "Downloads", "GalleryStudio"),
@@ -90,9 +98,11 @@ DEFAULTS = {
     "il_novideos": False,
     "il_extra": "",
     "cdl_exe": "cyberdrop-dl",
-    "cdl_preset": "v9 (documented flags)",
-    "cdl_template": CDL_PRESETS["v9 (documented flags)"],
+    "cdl_preset": CDL_AUTO,
+    "cdl_template": CDL_PRESETS[CDL_V10],
     "cdl_extra": "",
+    "cdl_cookies": "",
+    "cdl_ua": "",
     "cdl_domains": "cyberdrop, bunkr, gofile, pixeldrain, saint",
     "upd_auto": True,
     "jobs": [],
@@ -278,15 +288,141 @@ def route_engine(url: str, choice: str, domains: str, ig_auto: bool = True) -> s
     return "cyberdrop-dl" if any(k in host for k in keys) else "gallery-dl"
 
 
-def build_cdl_cmd(cfg: dict, dest: str, url: str) -> list:
-    exe = (cfg.get("cdl_exe") or "cyberdrop-dl").strip()
+def cdl_candidates() -> list:
+    """Places a Cyberdrop-DL install usually ends up (uv tool, pipx, pip --user, python.org installs)."""
+    home = os.path.expanduser("~")
+    appdata = os.environ.get("APPDATA", os.path.join(home, "AppData", "Roaming"))
+    local = os.environ.get("LOCALAPPDATA", os.path.join(home, "AppData", "Local"))
+    exe = "cyberdrop-dl.exe" if os.name == "nt" else "cyberdrop-dl"
+    out = [os.path.join(home, ".local", "bin", exe)]
+    for tool in ("cyberdrop-dl-patched", "cyberdrop-dl"):
+        out.append(os.path.join(appdata, "uv", "tools", tool, "Scripts", exe))
+        out.append(os.path.join(home, ".local", "share", "uv", "tools", tool, "bin", exe))
+        out.append(os.path.join(home, "pipx", "venvs", tool, "Scripts", exe))
+    for base in (os.path.join(appdata, "Python"), os.path.join(local, "Programs", "Python")):
+        try:
+            for d in sorted(os.listdir(base), reverse=True):
+                out.append(os.path.join(base, d, "Scripts", exe))
+        except OSError:
+            pass
+    return out
+
+
+def find_cdl(configured: str) -> Optional[str]:
+    configured = (configured or "").strip().strip('"')
+    if configured:
+        found = shutil.which(configured) or (configured if os.path.isfile(configured) else None)
+        if found or configured != "cyberdrop-dl":
+            return found
+    found = shutil.which("cyberdrop-dl")
+    if found:
+        return found
+    return next((c for c in cdl_candidates() if os.path.isfile(c)), None)
+
+
+_CDL_VERSION_CACHE = {}
+
+
+def cdl_version(path: str) -> Optional[tuple]:
+    """(major, minor, patch) from `cyberdrop-dl --version`, cached per file. None if it can't be read."""
+    try:
+        key = (path, os.path.getmtime(path))
+    except OSError:
+        key = (path, 0)
+    if key in _CDL_VERSION_CACHE:
+        return _CDL_VERSION_CACHE[key]
+    ver = None
+    try:
+        kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+        r = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=60,
+                           encoding="utf-8", errors="replace", **kw)
+        m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", (r.stdout or "") + (r.stderr or ""))
+        if m:
+            ver = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+    except Exception:  # noqa
+        pass
+    _CDL_VERSION_CACHE[key] = ver
+    return ver
+
+
+def build_cdl_cmd(cfg: dict, dest: str, url: str, exe: str, ver: Optional[tuple]) -> list:
+    preset = CDL_OLD_PRESET_NAMES.get(cfg.get("cdl_preset"), cfg.get("cdl_preset"))
+    v10 = ver is None or ver[0] >= 10
+    if preset == CDL_AUTO or preset not in CDL_PRESETS:
+        template = CDL_PRESETS[CDL_V10 if v10 else CDL_V9]
+    else:
+        template = cfg.get("cdl_template") or CDL_PRESETS[preset]
+        v10 = preset == CDL_V10
+    extra = []
+    if cfg.get("cdl_cookies"):
+        extra += ["--cookies", cfg["cdl_cookies"]]
+    if cfg.get("cdl_ua"):
+        extra += ["--network.user-agent" if v10 else "--user-agent", cfg["cdl_ua"]]
+    extra += split_args(cfg.get("cdl_extra", ""))
     out = []
-    for tok in split_args(cfg.get("cdl_template") or CDL_PRESETS["v9 (documented flags)"]):
+    for tok in split_args(template):
         if tok == "{extra}":
-            out += split_args(cfg.get("cdl_extra", ""))
+            out += extra
         else:
             out.append(tok.replace("{exe}", exe).replace("{dest}", dest).replace("{url}", url))
     return out
+
+
+CDL_LOG_DIR = os.path.join(os.environ.get("APPDATA", os.path.join(os.path.expanduser("~"), "AppData", "Roaming")),
+                           "cyberdrop-dl", "Logs")
+CDL_ERROR_HINTS = {
+    "ddos-guard": "The site's anti-bot protection (DDoS-Guard) blocked Cyberdrop-DL. Add a cookies file and your "
+                  "browser's user agent in Settings > Cyberdrop-DL.",
+    "cloudflare": "Cloudflare blocked Cyberdrop-DL. Add a cookies file and your browser's user agent in Settings, "
+                  "or set up FlareSolverr.",
+    "login": "This site needs you to be logged in. Add a cookies file exported from your browser in Settings.",
+    "unsupported": "Cyberdrop-DL doesn't support this link. Try the plain album or thread URL, or use gallery-dl.",
+    "429": "The site is rate-limiting you. Wait a while and retry.",
+}
+
+
+def read_cdl_report(started: float) -> Optional[dict]:
+    """Parse the Run/Download stats and error sections that Cyberdrop-DL writes to downloader.log.
+    Returns None if the log wasn't written during this job."""
+    path = os.path.join(CDL_LOG_DIR, "downloader.log")
+    try:
+        if os.path.getmtime(path) < started - 2:
+            return None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return None
+
+    def stat(label):
+        m = re.findall(rf"{re.escape(label)}:\s*(\d+)\s*files", text)
+        return int(m[-1]) if m else 0
+
+    def section(title):
+        out = {}
+        i = text.rfind(title + ":")
+        if i < 0:
+            return out
+        for line in text[i:].splitlines()[1:]:
+            line = re.sub(r"^\[[^\]]*\]\s*", "", line).strip()
+            line = re.sub(r"^(INFO|WARNING|ERROR|DEBUG)\s+", "", line).strip()
+            if not line or line.startswith("---"):
+                break
+            m = re.match(r"-?\s*(.+?):\s*(\d+)$", line)
+            if m:
+                out[m.group(1)] = int(m.group(2))
+        return out
+
+    return {"downloaded": stat("Downloaded"), "failed": stat("Failed"),
+            "skipped_prev": stat("Skipped (previously downloaded)"), "skipped_cfg": stat("Skipped (by config)"),
+            "scrape_errors": section("Scrape Errors"), "download_errors": section("Download Errors")}
+
+
+def cdl_hint(errors: dict) -> Optional[str]:
+    names = " ".join(errors).lower()
+    for key, hint in CDL_ERROR_HINTS.items():
+        if key in names:
+            return hint
+    return None
 
 
 def bar_text(frac: Optional[float], width: int = 10) -> str:
@@ -357,6 +493,7 @@ class App(ctk.CTk):
         self.cur_part = None
         self.speed_win = deque(maxlen=10)
         self.cur_indet = False
+        self.cdl_reports = {}
 
         self.grid_columnconfigure(2, weight=1)
         self.grid_rowconfigure(0, weight=1)
@@ -607,7 +744,14 @@ class App(ctk.CTk):
                      ).grid(row=1, column=0, sticky="w", padx=28, pady=(6, 12))
 
         self.v = {k: tk.StringVar(value=str(self.cfg.get(k, ""))) for k in
-                 ("dest", "cookies", "gdl_extra", "gdl_exe", "cdl_exe", "cdl_preset", "cdl_template", "cdl_extra", "cdl_domains")}
+                 ("dest", "cookies", "gdl_extra", "gdl_exe", "cdl_exe", "cdl_preset", "cdl_template", "cdl_extra", "cdl_domains",
+                  "cdl_cookies", "cdl_ua")}
+        _old = self.v["cdl_preset"].get()
+        if _old in CDL_OLD_PRESET_NAMES and self.v["cdl_template"].get() == CDL_PRESETS[CDL_OLD_PRESET_NAMES[_old]]:
+            self.v["cdl_preset"].set(CDL_AUTO)
+        self.v["cdl_preset"].set(CDL_OLD_PRESET_NAMES.get(self.v["cdl_preset"].get(), self.v["cdl_preset"].get()))
+        if self.v["cdl_preset"].get() not in (CDL_AUTO, *CDL_PRESETS):
+            self.v["cdl_preset"].set(CDL_AUTO)
         self.v_prescan = tk.BooleanVar(value=bool(self.cfg.get("prescan", True)))
         for k in ("il_login", "il_session", "il_extra"):
             self.v[k] = tk.StringVar(value=str(self.cfg.get(k, "")))
@@ -663,15 +807,23 @@ class App(ctk.CTk):
 
         cd = section("Cyberdrop-DL (external)")
         field(cd, "Executable", self.v["cdl_exe"], browse=lambda: self._browse_file(self.v["cdl_exe"]),
-              hint="Install separately (for example: pip install cyberdrop-dl-patched), then use its command name or full path here.")
+              hint="Install it separately (for example: uv tool install cyberdrop-dl-patched). Leave this as "
+                   "cyberdrop-dl and the app looks in the usual uv, pipx and pip install folders by itself.")
         ctk.CTkLabel(cd, text="Command syntax", text_color=MUTED, font=ctk.CTkFont(size=12)).grid(row=cd._r, column=0, sticky="w", padx=(18, 12), pady=5)
-        ctk.CTkOptionMenu(cd, values=list(CDL_PRESETS), variable=self.v["cdl_preset"], command=self._preset_changed,
+        ctk.CTkOptionMenu(cd, values=[CDL_AUTO, *CDL_PRESETS], variable=self.v["cdl_preset"], command=self._preset_changed,
                           fg_color=FIELD, button_color=BTN_H, button_hover_color="#33333a", corner_radius=2, height=34,
                           dropdown_fg_color=FIELD).grid(row=cd._r, column=1, sticky="w", pady=5)
         cd._r += 1
         field(cd, "Command template", self.v["cdl_template"],
-              hint="Placeholders: {exe} {dest} {url} {extra}. Cyberdrop-DL's CLI changed between v9 and v10, so check "
-                   "`cyberdrop-dl --help` and edit this if your version differs.")
+              hint="Only used when Command syntax is v9 or v10. Auto-detect checks your Cyberdrop-DL version and picks "
+                   "the right command itself. Placeholders: {exe} {dest} {url} {extra}.")
+        field(cd, "Cookies file", self.v["cdl_cookies"], browse=lambda: self._browse_file(self.v["cdl_cookies"]),
+              placeholder="optional (cookies.txt exported from your browser)",
+              hint="Needed for sites behind a login or anti-bot check, like SimpCity. Export cookies while logged in, "
+                   "with a browser extension such as \"Get cookies.txt LOCALLY\".")
+        field(cd, "User agent", self.v["cdl_ua"], placeholder="optional (your browser's user agent)",
+              hint="Use the same browser you exported the cookies from. Anti-bot cookies usually only work with "
+                   "that browser's user agent.")
         field(cd, "Extra arguments", self.v["cdl_extra"], placeholder="optional")
         tr = ctk.CTkFrame(cd, fg_color="transparent")
         tr.grid(row=cd._r, column=1, sticky="w", pady=(4, 14))
@@ -743,7 +895,8 @@ class App(ctk.CTk):
             var.set(f)
 
     def _preset_changed(self, choice):
-        self.v["cdl_template"].set(CDL_PRESETS[choice])
+        if choice in CDL_PRESETS:
+            self.v["cdl_template"].set(CDL_PRESETS[choice])
 
     def _collect_cfg(self):
         for k, var in self.v.items():
@@ -773,20 +926,19 @@ class App(ctk.CTk):
     def _test_cdl(self):
         self._collect_cfg()
         exe = self.cfg["cdl_exe"] or "cyberdrop-dl"
-        self.cdl_test_lbl.configure(text="Checking…", text_color=MUTED)
+        self.cdl_test_lbl.configure(text="Checking… (Cyberdrop-DL can take a while to start)", text_color=MUTED)
 
         def work():
-            found = shutil.which(exe) or (exe if os.path.isfile(exe) else None)
+            found = find_cdl(exe)
             if not found:
-                self.q.put(("cdl_test", f"Not found: {exe}", False))
+                self.q.put(("cdl_test", f"Not found: {exe}. Install it, or pick cyberdrop-dl.exe with Browse.", False))
                 return
-            try:
-                kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
-                r = subprocess.run([found, "--version"], capture_output=True, text=True, timeout=30, **kw)
-                out = (r.stdout or r.stderr or "").strip().splitlines()
-                self.q.put(("cdl_test", f"Found — {out[0] if out else found}", True))
-            except Exception as e:
-                self.q.put(("cdl_test", f"Couldn't run it: {e}", False))
+            ver = cdl_version(found)
+            if not ver:
+                self.q.put(("cdl_test", f"Found {found}, but couldn't read its version.", False))
+                return
+            syntax = "v10" if ver[0] >= 10 else "v9"
+            self.q.put(("cdl_test", f"Found v{'.'.join(map(str, ver))} ({syntax} commands) at {found}", True))
         threading.Thread(target=work, daemon=True).start()
 
     def _gdl_tool(self, mode):
@@ -946,6 +1098,34 @@ class App(ctk.CTk):
         self._collect_cfg()
         self._persist()
         self.destroy()
+
+    def _apply_cdl_report(self, j, rep):
+        """Cyberdrop-DL exits with code 0 even when everything was blocked, so check its own stats."""
+        if rep is None:
+            if j.files == 0:
+                self._log("[cyberdrop-dl] Finished, but no new files appeared and its log couldn't be read.")
+            return
+        errors = {**rep["scrape_errors"], **rep["download_errors"]}
+        n_err = sum(errors.values()) + rep["failed"]
+        j.errors = n_err
+        if rep["downloaded"]:
+            j.files = max(j.files, rep["downloaded"])
+        summary = (f"{rep['downloaded']} downloaded, {rep['skipped_prev']} already downloaded, "
+                   f"{rep['skipped_cfg']} skipped by settings, {rep['failed']} failed")
+        self._log(f"[cyberdrop-dl] {summary}")
+        if errors:
+            self._log("[cyberdrop-dl] Errors: " + ", ".join(f"{k} ({v})" for k, v in errors.items()))
+        hint = cdl_hint(errors)
+        if n_err and rep["downloaded"] == 0:
+            j.status = "Failed"
+        elif n_err:
+            j.status = "Needs attention"
+        elif rep["downloaded"] == 0 and rep["skipped_prev"] == 0:
+            j.status = "Needs attention"
+            hint = hint or "Cyberdrop-DL found nothing to download at this link."
+        if hint and j.status != "Completed":
+            self._log(f"[cyberdrop-dl] {hint}")
+        self._log(f"[cyberdrop-dl] Full details: {os.path.join(CDL_LOG_DIR, 'downloader.log')}")
 
     # ------------------------------- updates ---------------------------------
     def _upd_status(self, text, color=MUTED):
@@ -1143,7 +1323,16 @@ class App(ctk.CTk):
                     return -3
                 cmd = build_il_cmd(cfg, dest, name)
             else:
-                cmd = build_cdl_cmd(cfg, dest, job.url)
+                exe = find_cdl(cfg.get("cdl_exe", ""))
+                if not exe:
+                    self.q.put(("lines", job.id, ["Couldn't find Cyberdrop-DL. Install it, or set its path in "
+                                                  "Settings > Cyberdrop-DL > Executable."]))
+                    return -3
+                ver = cdl_version(exe)
+                cmd = build_cdl_cmd(cfg, dest, job.url, exe, ver)
+                self.q.put(("lines", job.id, [f"Cyberdrop-DL {'.'.join(map(str, ver)) if ver else '(unknown version)'}: "
+                                              + " ".join(cmd[1:])]))
+                cdl_started = time.time()
 
             b0, f0, _ = scan_dir(dest)
             stop_evt = threading.Event()
@@ -1175,6 +1364,8 @@ class App(ctk.CTk):
             rc = self.proc.wait()
             stop_evt.set()
             t.join(timeout=60)
+            if job.engine == "cyberdrop-dl" and not self.stop_requested:
+                self.q.put(("cdl_report", job.id, read_cdl_report(cdl_started)))
             return -2 if self.stop_requested else rc
         except Exception as e:  # noqa
             self.q.put(("lines", job.id, [f"Error: {e}"]))
@@ -1335,6 +1526,8 @@ class App(ctk.CTk):
                 self.cur_part = msg[4]
                 self.speed_win.append((time.time(), sum(x.size for x in self.jobs.values())))
                 self._refresh_row(j)
+        elif kind == "cdl_report":
+            self.cdl_reports[msg[1]] = msg[2]
         elif kind == "job_end":
             _, jid, rc, stopped = msg
             j = self.jobs.get(jid)
@@ -1347,8 +1540,8 @@ class App(ctk.CTk):
                     j.status = "Needs attention"
                 else:
                     j.status = "Failed"
-                if j.status == "Completed" and j.engine == "cyberdrop-dl" and j.files == 0:
-                    self._log("[cyberdrop-dl] finished, but no new files appeared in the download folder.")
+                if j.engine == "cyberdrop-dl" and j.status == "Completed":
+                    self._apply_cdl_report(j, self.cdl_reports.pop(jid, None))
                 self._log(f"[{j.engine}] {j.status}: {j.url}  ({j.files} files, {fmt_bytes(j.size)})")
                 self._refresh_row(j)
             self.run_done += 1

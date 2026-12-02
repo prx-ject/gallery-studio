@@ -49,12 +49,15 @@ The release description is shown to users in the update prompt. The attached fil
 ## Notes
 
 - Settings and the queue are saved to `~/.gallery_studio.json`.
-- Cyberdrop-DL's command line changed between v9 and v10. Check `cyberdrop-dl --help` and adjust the command template in Settings if needed.
+- Cyberdrop-DL is found automatically if it's on your PATH or installed with uv, pipx or pip. Its version is detected so the right command (v9 or v10) is used. You can still pick a fixed syntax or edit the command in Settings.
+- Cyberdrop-DL exits normally even when a site blocks it, so after each job Gallery Studio reads Cyberdrop-DL's own log (`%APPDATA%\cyberdrop-dl\Logs\downloader.log`) and marks blocked or empty runs as Failed or Needs attention, with the reason in the Activity log.
+- Sites behind a login or anti-bot check (for example SimpCity, which uses DDoS-Guard) need a cookies file exported from your browser, plus that browser's user agent. Both are in Settings › Cyberdrop-DL.
 - instaloader needs a login for private profiles, stories and highlights. Log in once in a terminal with `instaloader --login yourname`, then enter the same username in Settings.
 - Single-file PyInstaller builds can trigger antivirus false positives. Changing `--onefile` to `--onedir` in `build.bat` usually helps.
 
 ## Version history
 
+- **1.4**: Cyberdrop-DL auto-detection (install location and v9/v10 commands), cookies and user-agent settings, and real success/failure status from Cyberdrop-DL's log
 - **1.3**: Check for updates from GitHub, with one-click install of the release exe
 - **1.2**: instaloader engine for Instagram profiles
 - **1.1**: gallery-dl "Update to dev" button and optional external gallery-dl executable
