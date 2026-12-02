@@ -40,11 +40,9 @@ Gallery Studio checks the latest release on this repo, on startup (can be turned
 
 ### Publishing a new version
 
-1. Bump `VERSION` in `app.py` (for example `"1.4"`) and push to `main`.
-2. Run `build.bat` to build `dist\GalleryStudio.exe`.
-3. On GitHub, go to **Releases › Draft a new release**, create a tag that matches the version (`v1.4`), write what changed in the description, attach `GalleryStudio.exe`, and publish.
+Releases are automatic. When `VERSION` in `app.py` changes to a version that has no release yet, the **Build and release** workflow (`.github/workflows/release.yml`) builds `GalleryStudio.exe` on a Windows runner and publishes it as release `v<version>`. The release notes come from that version's line under Version history below.
 
-The release description is shown to users in the update prompt. The attached file must be named `GalleryStudio.exe`.
+So to ship a version: bump `VERSION`, add a Version history line, and push to `main`. You can also run the workflow by hand from the repo's **Actions** tab.
 
 ## Notes
 
